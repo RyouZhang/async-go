@@ -1,227 +1,116 @@
-# async-go
+# async-go v2
 
-A lightweight Go library for asynchronous programming patterns, including concurrent execution, batching, request merging, KV caching, and worker pool management.
+A lightweight, zero-dependency Go library for asynchronous concurrency patterns: typed `Cmd[T]` orchestration (`Run`, `Merge`, `All`, `Any`, `Parallel`), composable wrappers (`Safety`, `WithTimeout`, `WithRetry`), an internalized global priority pool, and micro-batching with idempotent merging & dynamic grouping (`batch/`).
 
 ## Installation
 
 ```bash
-go get github.com/RyouZhang/async-go
+go get github.com/RyouZhang/async-go/v2
 ```
 
-## Core Functions (`async.go`)
+## Architecture
 
-### Panic Recovery
+```text
+async-go/ (package async)
+├── pool.go       # Internal global priority pool (LowPriority / HighPriority)
+├── merge.go      # Internal sharded merge table (GOMAXPROCS*8, type-isolated)
+├── utils.go      # SetPanicHandler, Safety, WithTimeout, WithRetry
+├── async.go      # Cmd[T]: Run, Merge, All, Any, Parallel
+└── batch/        # Idempotent merge + dynamic GroupBy + count/time micro-batching
+    ├── batch.go
+    └── group.go
+```
+
+## Global Pool Configuration (`pool.go`)
+
+All `Cmd[T]` primitives and `batch.Group` executions share an internal global worker pool with two priorities (`async.LowPriority` / `async.HighPriority`). Configuration is optional (defaults to `max(runtime.GOMAXPROCS(0)*256, 1024)` workers) and should be set at startup before first use:
 
 ```go
-// Set a global panic handler
+async.SetPoolOption(async.DefaultOption().SetMaxWorkers(512))
+```
+
+## Core Primitives (`async.go`)
+
+```go
+// Run: execute a single task asynchronously
+val, err := async.New(fetchUser).Priority(async.HighPriority).Run()
+
+// Merge: deduplicate concurrent calls sharing the same key & return type
+user, err := async.New(func() (User, error) {
+    return fetchUserFromDB("123")
+}).Priority(async.HighPriority).Merge("user:123")
+
+// All: all must succeed; fails fast on first error and skips queued siblings
+vals, err := async.New(taskA, taskB, taskC).All()
+
+// Any: first success wins and skips queued siblings; returns errors.Join if all fail
+first, err := async.New(primary, replica).Any()
+
+// Parallel: run all with sliding-window concurrency limit and collect []async.Result[T]
+results := async.New(t1, t2, t3, t4).Parallel(2)
+```
+
+## Utilities (`utils.go`)
+
+```go
+// Global panic callback
 async.SetPanicHandler(func(err any) {
     log.Println("recovered:", err)
 })
 
-// Run a function with panic recovery
-res, err := async.Safety(func() (any, error) {
-    return doSomething()
+// Synchronous panic-safe wrapper
+val, err := async.Safety(func() (int, error) {
+    return compute()
 })
+
+// Composable timeout & retry wrappers (safe inside Run/All/Any/Parallel/Merge)
+res, err := async.New(
+    async.WithRetry(async.WithTimeout(fetchUser, 500*time.Millisecond), 3, 100*time.Millisecond),
+).Run()
+
+results := async.New(
+    async.WithTimeout(fn1, time.Second),
+    async.WithTimeout(fn2, time.Second),
+).Parallel(4)
 ```
 
-### Lambda / Call
+## Micro-Batching (`batch/` sub-package)
 
-Execute a function asynchronously with an optional timeout. Pass `async.Unlimit` (0) for no timeout.
-
-```go
-// Lambda: run a closure with timeout
-res, err := async.Lambda(func() (any, error) {
-    return fetchData()
-}, 5*time.Second)
-
-// Call: run a Method with arguments and timeout
-res, err := async.Call(myMethod, 5*time.Second, arg1, arg2)
-```
-
-### Retry
-
-Retry a function up to `maxCount` times with incremental backoff.
-
-```go
-res, err := async.Retry(func() (any, error) {
-    return unreliableCall()
-}, 3, 500*time.Millisecond)
-```
-
-### Concurrent Execution
-
-```go
-methods := []async.LambdaMethod{taskA, taskB, taskC}
-
-// All: run all concurrently, wait for all to complete
-results := async.All(methods, 10*time.Second)
-
-// Series: run sequentially, stop on first error
-results := async.Series(methods, 10*time.Second)
-
-// Any: run all concurrently, fail fast on first error
-results, err := async.Any(methods, 10*time.Second)
-
-// AnyOne: run all concurrently, succeed fast on first success
-res, errs := async.AnyOne(methods, 10*time.Second)
-```
-
-### Flow
-
-Chain a series of methods where each step receives the output of the previous one.
-
-```go
-res, err := async.Flow(enterMethod, []any{initialArg}, []async.Method{step1, step2}, 5*time.Second)
-```
-
-### Parallel / Foreach / For
-
-Execute tasks concurrently with a concurrency limit.
-
-```go
-// Parallel: run lambdas with max concurrency
-results := async.Parallel(methods, 8)
-
-// Foreach: iterate over a slice concurrently
-results := async.Foreach(items, func(i int) (any, error) {
-    return process(items[i])
-}, 16)
-
-// For: run a method for indices [0, count) concurrently
-results := async.For(100, func(i int) (any, error) {
-    return compute(i)
-}, 32)
-```
-
-## Worker Pool (`pool.go`)
-
-Register named worker pools with a fixed concurrency limit, then execute tasks against them.
-
-```go
-// Register a pool with max 10 concurrent workers
-async.RegisterPool("my-pool", 10)
-
-// Execute 100 tasks using the pool
-results := async.Pool("my-pool", 100, func(i int) (any, error) {
-    return process(i)
-})
-```
-
-## Task Group (`task/` sub-package)
-
-> **Replaces the deprecated `batch.go`** — use `task` for all new batch/grouping workloads.
-
-The `task` sub-package provides a powerful task scheduling system with support for **batching**, **merging** (deduplication), and **grouping**.
-
-### Interfaces
+Supports **idempotent merging** (`MergeTask`), **dynamic partition grouping** (`GroupTask`), **count/time window flushing** (`BatchSize` / `TimeRange`), and **bounded worker concurrency** (`MaxWorker`) backed by `async`'s shared global pool — with zero idle goroutines or timers.
 
 | Interface | Method | Description |
 |-----------|--------|-------------|
-| `Task` | `UniqueId() string` | **Required.** Must return a unique identifier for the task. |
-| `MergeTask` | `MergeBy() string` | Optional. Tasks with the same `MergeBy` key share a single result. |
-| `GroupTask` | `GroupBy() string` | Optional. Tasks with the same `GroupBy` key are batched together. |
+| `Task` | `UniqueId() string` | **Required.** Task identifier used to map handler results (`map[string]R`). |
+| `MergeTask` | `MergeBy() string` | Optional. In-flight tasks sharing a non-empty key coalesce into one execution. |
+| `GroupTask` | `GroupBy() string` | Optional. Tasks sharing a non-empty key are batched up to `BatchSize` or `TimeRange`. |
 
-### Usage
-
-```go
-import "github.com/RyouZhang/async-go/task"
-
-// Register a task group with a batch handler and options
-task.RegisterTaskGroup("fetch-users", func(tasks ...task.Task) (map[string]any, error) {
-    // Process tasks in batch, return results keyed by UniqueId
-    results := make(map[string]any)
-    for _, t := range tasks {
-        results[t.UniqueId()] = fetchUser(t)
-    }
-    return results, nil
-}, task.DefaultOption().WithBatchSize(64).WithMaxWorker(4).WithTimeRange(20))
-
-// Execute a single task
-res, err := task.Exec(ctx, "fetch-users", myTask)
-
-// Execute multiple tasks
-results := task.BatchExec(ctx, "fetch-users", task1, task2, task3)
-```
-
-### Options
+Defaults (`batch.DefaultOption()`): `BatchSize=32`, `MaxWorker=8`, `TimeRange=10ms`, `Priority=async.LowPriority`.
 
 ```go
-opt := task.DefaultOption()       // batchSize=32, maxWorker=8, timeRange=10ms
-opt.WithBatchSize(64)             // Max tasks per batch
-opt.WithMaxWorker(16)              // Max concurrent workers
-opt.WithTimeRange(50)             // Timer interval in milliseconds for flushing pending tasks
+import (
+    "github.com/RyouZhang/async-go/v2"
+    "github.com/RyouZhang/async-go/v2/batch"
+)
+
+g, err := batch.New(func(tasks ...*UserTask) (map[string]User, error) {
+    return batchFetchUsers(tasks)
+}, batch.DefaultOption().
+    BatchSize(64).
+    MaxWorker(4).
+    TimeRange(10*time.Millisecond).
+    Priority(async.HighPriority))
+if err != nil {
+    panic(err)
+}
+defer g.Stop() // stops accepting new tasks, flushes queued batches, and waits for completion
+
+user, err := g.Exec(task1)
+results   := g.BatchExec(task1, task2, task3) // map[string]async.Result[User]
+_          = g.AsyncExec(task4)
+
+// Update batching options at runtime
+g.Update(batch.DefaultOption().BatchSize(128).MaxWorker(8))
 ```
-
-### Update at Runtime
-
-```go
-task.UpdateTaskGroup("fetch-users", task.DefaultOption().WithMaxWorker(16))
-```
-
-## Request Merging (`merge.go`)
-
-Deduplicate concurrent requests by key — only one execution per unique key, with the result shared across all callers.
-
-```go
-m := async.NewMerge()
-defer m.Destroy()
-
-// Concurrent calls with the same key will share one execution
-res, err := m.Exec("user:123", func() (any, error) {
-    return fetchFromDB("user:123")
-})
-```
-
-## KV Cache (`kvcache.go`)
-
-A goroutine-safe in-memory key-value cache with optional TTL, LRU eviction, and max size limit. All operations are serialized through an internal run loop.
-
-```go
-cache := async.NewKVCache().TTL(300).LRU(true).MaxSize(1000)
-defer cache.Destroy()
-
-// Write
-cache.Commit(func(kv *async.KVData) (any, error) {
-    kv.Set("key1", "value1")
-    kv.MSet([]any{"k2", "k3"}, []any{"v2", "v3"})
-    return nil, nil
-})
-
-// Read
-res, err := cache.Commit(func(kv *async.KVData) (any, error) {
-    return kv.Get("key1")
-})
-
-// Delete
-cache.Commit(func(kv *async.KVData) (any, error) {
-    kv.Del("key1")
-    return nil, nil
-})
-```
-
-## ~~Batch (`batch.go`)~~ — DEPRECATED
-
-> **`batch.go` is deprecated.** Use the [`task`](#task-group-task-sub-package) sub-package instead, which provides a more flexible and feature-rich replacement with support for task merging, grouping, configurable worker pools, and runtime option updates.
-
-<details>
-<summary>Legacy API reference (click to expand)</summary>
-
-`batch.go` provided a global batch request system using `RegisterGroup`, `Get`, `ForceGet`, `MGet`, and `ForceMGet`. It relied on global state with a single run loop and lacked support for task grouping, merging, and worker concurrency control.
-
-```go
-// DEPRECATED — migrate to task sub-package
-async.RegisterGroup("users", 50, batchFetchUsers, cacheProvider)
-res, err := async.Get("users", userId)
-results := async.MGet("users", id1, id2, id3)
-```
-
-**Migration guide:**
-1. Define a struct implementing `task.Task` (and optionally `task.MergeTask` / `task.GroupTask`).
-2. Replace `RegisterGroup` with `task.RegisterTaskGroup`.
-3. Replace `Get` / `MGet` with `task.Exec` / `task.BatchExec`.
-4. Handle caching externally or within your batch handler.
-
-</details>
 
 ## License
 

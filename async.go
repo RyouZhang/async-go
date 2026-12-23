@@ -2,302 +2,249 @@ package async
 
 import (
 	"errors"
-	"fmt"
-	"sync"
-	"time"
+	"reflect"
+	"sync/atomic"
 )
 
-const Unlimit = 0
+var (
+	ErrEmpty   = errors.New("Async_Empty")
+	ErrTimeout = errors.New("Async_Timeout")
+)
 
-type Method func(args ...any) (any, error)
-type LambdaMethod func() (any, error)
-
-var panicHandler func(any)
-
-func SetPanicHandler(handler func(any)) {
-	panicHandler = handler
+type Result[T any] struct {
+	Val T
+	Err error
 }
 
-func Safety(method func() (any, error)) (res any, err error) {
-	defer func() {
-		if e := recover(); e != nil {
-			_, ok := e.(error)
-			if ok {
-				err = e.(error)
-			} else {
-				err = fmt.Errorf("%v", e)
-			}
-			if panicHandler != nil {
-				panicHandler(err)
-			}
-		}
-	}()
-	res, err = method()
-	return
+type Cmd[T any] struct {
+	methods  []func() (T, error)
+	priority int
 }
 
-func Retry(method func() (any, error), maxCount int, interval time.Duration) (any, error) {
-	count := 0
-	for {
-		res, err := Lambda(method, Unlimit)
-		if err == nil {
-			return res, err
-		}
-		count = count + 1
-		if count >= maxCount {
-			return nil, err
-		}
-		<-time.After(time.Duration(count) * interval)
+func New[T any](methods ...func() (T, error)) *Cmd[T] {
+	return &Cmd[T]{
+		methods:  methods,
+		priority: LowPriority,
 	}
 }
 
-type result struct {
-	val any
-	err error
-}
-
-func Lambda(method func() (any, error), timeout time.Duration) (any, error) {
-	output := make(chan *result, 1)
-	go func() {
-		defer close(output)
-		defer func() {
-			if e := recover(); e != nil {
-				err := fmt.Errorf("%s", e)
-				if panicHandler != nil {
-					panicHandler(err)
-				}
-				output <- &result{err: err}
-			}
-		}()
-		res, err := method()
-		output <- &result{val: res, err: err}
-	}()
-	if timeout > 0 {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case res := <-output:
-			{
-				return res.val, res.err
-			}
-		case <-timer.C:
-			{
-				return nil, errors.New("Async_Timeout")
-			}
-		}
-	} else {
-		res := <-output
-		return res.val, res.err
+func (c *Cmd[T]) Priority(priority int) *Cmd[T] {
+	switch {
+	case priority < LowPriority:
+		c.priority = LowPriority
+	case priority > HighPriority:
+		c.priority = HighPriority
+	default:
+		c.priority = priority
 	}
+	return c
 }
 
-func Call(m Method, timeout time.Duration, args ...any) (any, error) {
-	return Lambda(func() (any, error) {
-		return m(args...)
-	}, timeout)
-}
-
-func All(methods []LambdaMethod, timeout time.Duration) []any {
-	var wg sync.WaitGroup
-	result := make([]any, len(methods))
-	for i, m := range methods {
-		wg.Add(1)
-		go func(index int, method LambdaMethod) {
-			defer wg.Done()
-			res, err := Lambda(method, timeout)
-			if err != nil {
-				result[index] = err
-			} else {
-				result[index] = res
-			}
-		}(i, m)
+func (c *Cmd[T]) Run() (T, error) {
+	var zero T
+	if len(c.methods) == 0 {
+		return zero, ErrEmpty
 	}
-	wg.Wait()
-	return result
-}
 
-func Series(methods []LambdaMethod, timeout time.Duration) []any {
-	result := make([]any, 0)
-	for _, m := range methods {
-		res, err := Lambda(m, timeout)
-		if err != nil {
-			result = append(result, err)
-			return result
-		} else {
-			result = append(result, res)
-		}
+	output := make(chan Result[T], 1)
+	method := c.methods[0]
+	if err := getPool().submit(&poolJob{
+		priority: c.priority,
+		method: func() {
+			val, err := method()
+			output <- Result[T]{Val: val, Err: err}
+		},
+		onError: func(err error) {
+			output <- Result[T]{Err: err}
+		},
+	}); err != nil {
+		return zero, err
 	}
-	return result
+
+	res := <-output
+	return res.Val, res.Err
 }
 
-func Flow(enter Method, args []any, methods []Method, timeout time.Duration) (any, error) {
-	var (
-		res any
-		err error
-	)
-	res, err = Call(enter, timeout, args...)
+func (c *Cmd[T]) Merge(key string) (T, error) {
+	var zero T
+	if len(c.methods) == 0 {
+		return zero, ErrEmpty
+	}
+
+	method := c.methods[0]
+	k := mergeKey{typ: reflect.TypeFor[T](), key: key}
+	val, err := getMerge().exec(c.priority, k, func() (any, error) {
+		return method()
+	})
 	if err != nil {
+		return zero, err
+	}
+	if val == nil {
+		return zero, nil
+	}
+	return val.(T), nil
+}
+
+func (c *Cmd[T]) All() ([]T, error) {
+	if len(c.methods) == 0 {
+		return nil, ErrEmpty
+	}
+
+	n := len(c.methods)
+	results := make([]T, n)
+	errCh := make(chan error, 1)
+
+	var (
+		remaining atomic.Int32
+		aborted   atomic.Bool
+	)
+	remaining.Store(int32(n))
+
+	onFinish := func(err error) {
+		if aborted.CompareAndSwap(false, true) {
+			errCh <- err
+		}
+	}
+
+	for i, m := range c.methods {
+		if aborted.Load() {
+			break
+		}
+		idx, method := i, m
+		if err := getPool().submit(&poolJob{
+			priority: c.priority,
+			isAbort:  &aborted,
+			method: func() {
+				val, err := method()
+				if err != nil {
+					onFinish(err)
+					return
+				}
+				results[idx] = val
+				if remaining.Add(-1) == 0 {
+					onFinish(nil)
+				}
+			},
+			onError: onFinish,
+		}); err != nil {
+			onFinish(err)
+			break
+		}
+	}
+
+	if err := <-errCh; err != nil {
 		return nil, err
 	}
-	for _, m := range methods {
-		res, err = Call(m, timeout, res)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return res, nil
+	return results, nil
 }
 
-func Any(methods []LambdaMethod, timeout time.Duration) ([]any, error) {
-	resChan := make(chan []any, 1)
-	errChan := make(chan error, len(methods))
-	go func() {
-		defer func() {
-			close(resChan)
-			close(errChan)
-		}()
-		var wg sync.WaitGroup
-		result := make([]any, len(methods))
-		for i, m := range methods {
-			wg.Add(1)
-			go func(index int, method LambdaMethod) {
-				defer wg.Done()
-				res, err := Lambda(method, timeout)
-				if err != nil {
-					errChan <- err
-				} else {
-					result[index] = res
+func (c *Cmd[T]) Any() (T, error) {
+	var zero T
+	if len(c.methods) == 0 {
+		return zero, ErrEmpty
+	}
+
+	n := len(c.methods)
+	errs := make([]error, n)
+	resCh := make(chan *T, 1)
+
+	var (
+		remaining atomic.Int32
+		aborted   atomic.Bool
+	)
+	remaining.Store(int32(n))
+
+	onFinish := func(res *T) {
+		if aborted.CompareAndSwap(false, true) {
+			resCh <- res
+		}
+	}
+	onFail := func(idx int, err error) {
+		errs[idx] = err
+		if remaining.Add(-1) == 0 {
+			onFinish(nil)
+		}
+	}
+
+	for i, m := range c.methods {
+		if aborted.Load() {
+			break
+		}
+		idx, method := i, m
+		if err := getPool().submit(&poolJob{
+			priority: c.priority,
+			isAbort:  &aborted,
+			method: func() {
+				val, err := method()
+				if err == nil {
+					onFinish(&val)
+					return
 				}
-			}(i, m)
+				onFail(idx, err)
+			},
+			onError: func(err error) {
+				onFail(idx, err)
+			},
+		}); err != nil {
+			onFail(idx, err)
 		}
-		wg.Wait()
-		resChan <- result
-	}()
-	select {
-	case err := <-errChan:
-		return nil, err
-	case res := <-resChan:
-		return res, nil
 	}
+
+	res := <-resCh
+	if res == nil {
+		return zero, errors.Join(errs...)
+	}
+	return *res, nil
 }
 
-func AnyOne(methods []LambdaMethod, timeout time.Duration) (any, []error) {
-	resChan := make(chan any, len(methods))
-	errChan := make(chan []error, 1)
-	go func() {
-		defer func() {
-			close(resChan)
-			close(errChan)
-		}()
-		var wg sync.WaitGroup
-		errs := make([]error, len(methods))
-		for i, m := range methods {
-			wg.Add(1)
-			go func(index int, method LambdaMethod) {
-				defer wg.Done()
-				res, err := Lambda(method, timeout)
-				if err != nil {
-					errs[index] = err
-				} else {
-					resChan <- res
-				}
-			}(i, m)
+func (c *Cmd[T]) Parallel(maxCount int) []Result[T] {
+	if len(c.methods) == 0 {
+		return []Result[T]{}
+	}
+
+	n := len(c.methods)
+	limit := maxCount
+	if limit <= 0 {
+		limit = 1
+	}
+	if limit > n {
+		limit = n
+	}
+
+	results := make([]Result[T], n)
+	doneCh := make(chan struct{}, limit)
+
+	submitOne := func(idx int) {
+		method := c.methods[idx]
+		if err := getPool().submit(&poolJob{
+			priority: c.priority,
+			method: func() {
+				val, err := method()
+				results[idx] = Result[T]{Val: val, Err: err}
+				doneCh <- struct{}{}
+			},
+			onError: func(err error) {
+				results[idx] = Result[T]{Err: err}
+				doneCh <- struct{}{}
+			},
+		}); err != nil {
+			results[idx] = Result[T]{Err: err}
+			doneCh <- struct{}{}
 		}
-		wg.Wait()
-		errChan <- errs
-	}()
-	select {
-	case errs := <-errChan:
-		return nil, errs
-	case res := <-resChan:
-		return res, nil
 	}
-}
 
-func Parallel(methods []LambdaMethod, maxCount int) []any {
-	if maxCount == Unlimit {
-		maxCount = 64
+	nextIdx := 0
+	for nextIdx < limit {
+		submitOne(nextIdx)
+		nextIdx++
 	}
-	var wg sync.WaitGroup
-	workers := make(chan struct{}, maxCount)
-	results := make([]any, len(methods))
-	for index, method := range methods {
-		workers <- struct{}{}
-		wg.Add(1)
-		go func(i int, m LambdaMethod) {
-			defer func() {
-				<-workers
-				wg.Done()
-			}()
-			res, err := Lambda(m, 0)
-			if err != nil {
-				results[i] = err
-			} else {
-				results[i] = res
-			}
-		}(index, method)
-	}
-	wg.Wait()
-	close(workers)
-	return results
-}
 
-func Foreach(objs []any, method func(int) (any, error), maxConcurrent int) []any {
-	if maxConcurrent == Unlimit {
-		maxConcurrent = 64
+	for range n {
+		<-doneCh
+		if nextIdx < n {
+			submitOne(nextIdx)
+			nextIdx++
+		}
 	}
-	var wg sync.WaitGroup
-	workers := make(chan struct{}, maxConcurrent)
-	results := make([]any, len(objs))
-	for index := range objs {
-		workers <- struct{}{}
-		wg.Add(1)
-		go func(i int, method func(int) (any, error)) {
-			defer func() {
-				<-workers
-				wg.Done()
-			}()
-			res, err := Safety(func() (any, error) {
-				return method(i)
-			})
-			if err != nil {
-				results[i] = err
-			} else {
-				results[i] = res
-			}
-		}(index, method)
-	}
-	wg.Wait()
-	close(workers)
-	return results
-}
-
-func For(count int, method func(int) (any, error), maxConcurrent int) []any {
-	if maxConcurrent == Unlimit {
-		maxConcurrent = 64
-	}
-	var wg sync.WaitGroup
-	workers := make(chan struct{}, maxConcurrent)
-	results := make([]any, count)
-	for index := 0; index < count; index++ {
-		workers <- struct{}{}
-		wg.Add(1)
-		go func(i int, method func(int) (any, error)) {
-			defer func() {
-				<-workers
-				wg.Done()
-			}()
-			res, err := Safety(func() (any, error) {
-				return method(i)
-			})
-			if err != nil {
-				results[i] = err
-			} else {
-				results[i] = res
-			}
-		}(index, method)
-	}
-	wg.Wait()
-	close(workers)
 	return results
 }
