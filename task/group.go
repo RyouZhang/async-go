@@ -1,304 +1,287 @@
 package task
 
 import (
-	"context"
-	"fmt"
+	"errors"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/RyouZhang/async-go"
 )
 
+type item struct {
+	task Task
+	mkey string
+	val  any
+	err  error
+	done chan struct{}
+}
+
 type taskGroup struct {
-	name      string
-	batchSize atomic.Int32
-	timeRange atomic.Int32
-
-	requestQueue chan *request
-	resultQueue  chan *result
-	wg           sync.WaitGroup
-	shutdown     chan struct{}
-
-	workerCount atomic.Int64
-	maxWorker   atomic.Int64
-
-	taskToReq    map[string]*request
-	mergeTaskDic map[string][]Task
-	groupTaskDic map[string][]Task
-
-	tasks []Task
-
+	name   string
 	method func(...Task) (map[string]any, error)
+
+	mu        sync.Mutex
+	batchSize int
+	maxWorker int
+	timeRange time.Duration
+	stopped   bool
+	active    int
+	inflight  map[string]*item
+	staging   map[string][]*item
+	ready     [][]*item
+	timer     *time.Timer
+	timerGen  uint64
+
+	wg sync.WaitGroup
 }
 
 func newTaskGroup(name string, batchSize int, maxWorker int, timeRange int, method func(...Task) (map[string]any, error)) *taskGroup {
-	tg := &taskGroup{
-		name:         name,
-		requestQueue: make(chan *request, 128),
-		resultQueue:  make(chan *result, 128),
-		shutdown:     make(chan struct{}),
-		taskToReq:    make(map[string]*request),
-		mergeTaskDic: make(map[string][]Task),
-		groupTaskDic: make(map[string][]Task),
-		tasks:        make([]Task, 0),
-		method:       method,
+	if batchSize <= 0 {
+		batchSize = 32
 	}
-	tg.batchSize.Store(int32(batchSize))
-	tg.timeRange.Store(int32(timeRange))
-	tg.maxWorker.Store(int64(maxWorker))
-
-	go tg.runloop()
-
-	return tg
-}
-
-func (tg *taskGroup) runloop() {
-	tg.wg.Add(1)
-	defer tg.wg.Done()
-
-	isStop := false
-	ctx := context.Background()
-	timer := time.NewTimer(time.Duration(tg.timeRange.Load()) * time.Millisecond)
-	for {
-		if isStop && len(tg.taskToReq) == 0 {
-			return
-		}
-		select {
-		case <-tg.shutdown:
-			{
-				isStop = true
-			}
-		case req := <-tg.requestQueue:
-			{
-				for i, _ := range req.tasks {
-					t := req.tasks[i]
-
-					_, ok := tg.taskToReq[t.UniqueId()]
-					if !ok {
-						tg.taskToReq[t.UniqueId()] = req
-					} else {
-						if req.isAsync == false {
-							req.callback <- &result{key: t.UniqueId(), err: fmt.Errorf("duplicate unique id %s", t.UniqueId())}
-						}
-						req.count--
-						if req.count == 0 {
-							close(req.callback)
-						}
-						continue
-					}
-
-					// merge
-					_, ok = t.(MergeTask)
-					if ok {
-						mkey := t.(MergeTask).MergeBy()
-						if len(mkey) > 0 {
-							target, ok := tg.mergeTaskDic[mkey]
-							if ok {
-								tg.mergeTaskDic[mkey] = append(target, t)
-								continue
-							} else {
-								tg.mergeTaskDic[mkey] = []Task{t}
-							}
-						}
-					}
-					// group
-					_, ok = t.(GroupTask)
-					if ok {
-						gkey := t.(GroupTask).GroupBy()
-						if len(gkey) > 0 {
-							target, ok := tg.groupTaskDic[gkey]
-							if ok {
-								tg.groupTaskDic[gkey] = append(target, t)
-							} else {
-								tg.groupTaskDic[gkey] = []Task{t}
-							}
-							continue
-						}
-					}
-					// default
-					tg.tasks = append(tg.tasks, t)
-				}
-				tg.schedule(ctx)
-			}
-		case res := <-tg.resultQueue:
-			{
-				//check merge
-				if len(res.mkey) > 0 {
-					target, ok := tg.mergeTaskDic[res.mkey]
-					if ok {
-						for i, _ := range target {
-							t := target[i]
-							req, ok := tg.taskToReq[t.UniqueId()]
-							if ok {
-								if req.isAsync == false {
-									req.callback <- &result{
-										key: t.UniqueId(),
-										val: res.val,
-										err: res.err,
-									}
-								}
-								req.count--
-								if req.count == 0 {
-									close(req.callback)
-								}
-								delete(tg.taskToReq, t.UniqueId())
-							}
-						}
-						delete(tg.mergeTaskDic, res.mkey)
-					}
-				} else {
-					req, ok := tg.taskToReq[res.key]
-					if ok {
-						if req.isAsync == false {
-							req.callback <- res
-						}
-						req.count--
-						if req.count == 0 {
-							close(req.callback)
-						}
-
-						delete(tg.taskToReq, res.key)
-					}
-				}
-				tg.schedule(ctx)
-			}
-		case <-timer.C:
-			{
-				tg.timerSchedule(ctx)
-				timer.Reset(time.Duration(tg.timeRange.Load()) * time.Millisecond)
-			}
-		}
+	if maxWorker <= 0 {
+		maxWorker = 8
+	}
+	if timeRange <= 0 {
+		timeRange = 10
+	}
+	return &taskGroup{
+		name:      name,
+		method:    method,
+		batchSize: batchSize,
+		maxWorker: maxWorker,
+		timeRange: time.Duration(timeRange) * time.Millisecond,
+		inflight:  make(map[string]*item),
+		staging:   make(map[string][]*item),
 	}
 }
 
-func (tg *taskGroup) schedule(ctx context.Context) {
-	tg.scheduleGroupTask(ctx, int(tg.batchSize.Load()))
-	tg.scheduleTask(ctx)
+func mergeKey(t Task) string {
+	if mt, ok := t.(MergeTask); ok {
+		return mt.MergeBy()
+	}
+	return ""
 }
 
-func (tg *taskGroup) timerSchedule(ctx context.Context) {
-	tg.scheduleGroupTask(ctx, 0)
-	tg.scheduleTask(ctx)
+func groupKey(t Task) string {
+	if gt, ok := t.(GroupTask); ok {
+		return gt.GroupBy()
+	}
+	return ""
 }
 
-func (tg *taskGroup) scheduleGroupTask(ctx context.Context, max int) {
-	maxWorker := tg.maxWorker.Load()
-	if tg.workerCount.Load() >= maxWorker {
+func (tg *taskGroup) update(opt *Option) {
+	tg.mu.Lock()
+	defer tg.mu.Unlock()
+
+	if tg.stopped {
 		return
 	}
-	batchSize := int(tg.batchSize.Load())
-
-	delKeys := make([]string, 0)
-	for gkey, _ := range tg.groupTaskDic {
-		tasks := tg.groupTaskDic[gkey]
-
-		if len(tasks) < max {
-			continue
-		}
-
-		for {
-			if tg.workerCount.Load() >= maxWorker {
-				goto CLEAN
-			}
-			if len(tasks) <= batchSize {
-				tg.workerCount.Add(1)
-				go tg.running(ctx, tasks)
-				delKeys = append(delKeys, gkey)
-				break
-			}
-
-			target := tasks[:batchSize]
-			tasks = tasks[batchSize:]
-			tg.groupTaskDic[gkey] = tasks
-
-			tg.workerCount.Add(1)
-			go tg.running(ctx, target)
-		}
+	if opt.batchSize > 0 {
+		tg.batchSize = opt.batchSize
 	}
-CLEAN:
-	for i, _ := range delKeys {
-		gkey := delKeys[i]
-		delete(tg.groupTaskDic, gkey)
+	if opt.maxWorker > 0 {
+		tg.maxWorker = opt.maxWorker
 	}
+	if opt.timeRange > 0 {
+		tg.timeRange = time.Duration(opt.timeRange) * time.Millisecond
+	}
+
+	tg.flushStagingLocked(tg.batchSize)
+	tg.dispatchLocked()
 }
 
-func (tg *taskGroup) scheduleTask(ctx context.Context) {
-	maxWorker := tg.maxWorker.Load()
-	for {
-		if tg.workerCount.Load() >= maxWorker || len(tg.tasks) == 0 {
+func (tg *taskGroup) enqueue(tasks ...Task) ([]*item, error) {
+	tg.mu.Lock()
+	defer tg.mu.Unlock()
+
+	if tg.stopped {
+		return nil, ErrGroupStopped
+	}
+
+	items := make([]*item, len(tasks))
+	for i, t := range tasks {
+		items[i] = tg.submitLocked(t)
+	}
+	tg.dispatchLocked()
+	return items, nil
+}
+
+func (tg *taskGroup) submitLocked(t Task) *item {
+	mkey := mergeKey(t)
+	if mkey != "" {
+		if existing, ok := tg.inflight[mkey]; ok {
+			return existing
+		}
+	}
+
+	it := &item{
+		task: t,
+		mkey: mkey,
+		done: make(chan struct{}),
+	}
+	if mkey != "" {
+		tg.inflight[mkey] = it
+	}
+
+	gkey := groupKey(t)
+	if gkey == "" {
+		tg.pushReadyLocked([]*item{it})
+		return it
+	}
+
+	bucket := tg.staging[gkey]
+	id := t.UniqueId()
+	for _, queued := range bucket {
+		if queued.task.UniqueId() == id {
+			tg.pushReadyLocked(bucket)
+			bucket = nil
 			break
 		}
+	}
+	bucket = append(bucket, it)
 
-		t := tg.tasks[0]
-		tg.workerCount.Add(1)
-		go tg.running(ctx, []Task{t})
-		if len(tg.tasks) == 1 {
-			tg.tasks = tg.tasks[:0]
-		} else {
-			tg.tasks = tg.tasks[1:]
+	if len(bucket) >= tg.batchSize {
+		tg.pushReadyLocked(bucket)
+		delete(tg.staging, gkey)
+		if len(tg.staging) == 0 {
+			tg.stopTimerLocked()
 		}
+	} else {
+		tg.staging[gkey] = bucket
+		if tg.timer == nil {
+			tg.startTimerLocked()
+		}
+	}
+	return it
+}
+
+func (tg *taskGroup) pushReadyLocked(batch []*item) {
+	tg.wg.Add(1)
+	tg.ready = append(tg.ready, batch)
+}
+
+func (tg *taskGroup) flushStagingLocked(minSize int) {
+	batchSize := tg.batchSize
+	for gkey, bucket := range tg.staging {
+		for len(bucket) >= minSize {
+			n := len(bucket)
+			if n > batchSize {
+				n = batchSize
+			}
+			batch := make([]*item, n)
+			copy(batch, bucket[:n])
+			for i := 0; i < n; i++ {
+				bucket[i] = nil
+			}
+			bucket = bucket[n:]
+			tg.pushReadyLocked(batch)
+		}
+		if len(bucket) == 0 {
+			delete(tg.staging, gkey)
+		} else {
+			tg.staging[gkey] = bucket
+		}
+	}
+	if len(tg.staging) == 0 {
+		tg.stopTimerLocked()
 	}
 }
 
-func (tg *taskGroup) running(ctx context.Context, tasks []Task) {
-	defer func() {
-		tg.workerCount.Add(-1)
-	}()
-	_, err := async.Safety(func() (any, error) {
-		res, err := tg.method(tasks...)
-		if err != nil {
-			return nil, err
-		}
-
-		for i, _ := range tasks {
-			t := tasks[i]
-
-			mkey := ""
-			_, ok := t.(MergeTask)
-			if ok {
-				mkey = t.(MergeTask).MergeBy()
-			}
-
-			val, ok := res[t.UniqueId()]
-			if ok {
-				tg.resultQueue <- &result{
-					key:  t.UniqueId(),
-					mkey: mkey,
-					val:  val,
-				}
-			} else {
-				tg.resultQueue <- &result{
-					key:  t.UniqueId(),
-					mkey: mkey,
-					val:  nil,
-				}
-			}
-		}
-		return nil, nil
+func (tg *taskGroup) startTimerLocked() {
+	tg.timerGen++
+	gen := tg.timerGen
+	tg.timer = time.AfterFunc(tg.timeRange, func() {
+		tg.flush(gen)
 	})
-	if err == nil {
+}
+
+func (tg *taskGroup) stopTimerLocked() {
+	tg.timerGen++
+	if tg.timer != nil {
+		tg.timer.Stop()
+		tg.timer = nil
+	}
+}
+
+func (tg *taskGroup) flush(gen uint64) {
+	tg.mu.Lock()
+	defer tg.mu.Unlock()
+
+	if tg.stopped || gen != tg.timerGen {
 		return
 	}
+	tg.timer = nil
+	tg.flushStagingLocked(1)
+	tg.dispatchLocked()
+}
 
-	for i, _ := range tasks {
-		t := tasks[i]
-
-		mkey := ""
-		_, ok := t.(MergeTask)
-		if ok {
-			mkey = t.(MergeTask).MergeBy()
+func (tg *taskGroup) dispatchLocked() {
+	for tg.active < tg.maxWorker && len(tg.ready) > 0 {
+		batch := tg.ready[0]
+		tg.ready[0] = nil
+		tg.ready = tg.ready[1:]
+		if len(tg.ready) == 0 {
+			tg.ready = nil
+		} else if cap(tg.ready) > 64 && len(tg.ready)*2 <= cap(tg.ready) {
+			tg.ready = append([][]*item(nil), tg.ready...)
 		}
 
-		tg.resultQueue <- &result{
-			key:  t.UniqueId(),
-			mkey: mkey,
-			err:  err,
+		tg.active++
+		go tg.runBatch(batch)
+	}
+}
+
+func (tg *taskGroup) runBatch(batch []*item) {
+	defer tg.wg.Done()
+
+	tasks := make([]Task, len(batch))
+	for i, it := range batch {
+		tasks[i] = it.task
+	}
+
+	var resMap map[string]any
+	_, err := async.Safety(func() (any, error) {
+		if tg.method == nil {
+			return nil, errors.New("task: nil handler")
 		}
+		var callErr error
+		resMap, callErr = tg.method(tasks...)
+		return nil, callErr
+	})
+
+	for _, it := range batch {
+		if err != nil {
+			it.err = err
+		} else if resMap != nil {
+			it.val = resMap[it.task.UniqueId()]
+		}
+	}
+
+	tg.mu.Lock()
+	for _, it := range batch {
+		if it.mkey != "" && tg.inflight[it.mkey] == it {
+			delete(tg.inflight, it.mkey)
+		}
+	}
+	tg.active--
+	tg.dispatchLocked()
+	tg.mu.Unlock()
+
+	for _, it := range batch {
+		close(it.done)
 	}
 }
 
 func (tg *taskGroup) Stop() {
-	close(tg.shutdown)
+	tg.mu.Lock()
+	if !tg.stopped {
+		tg.stopped = true
+		tg.stopTimerLocked()
+		tg.flushStagingLocked(1)
+		tg.dispatchLocked()
+	}
+	tg.mu.Unlock()
+
 	tg.wg.Wait()
 }
